@@ -19,7 +19,8 @@ Open `.ai/specs/FEAT-xxx-<slug>/prd.md` and `acceptance.json` next to the origin
 5. **Assumptions.** Read the last section ("Assumptions & open questions"). Accept each `ASSUMPTION:` or change it, and answer every question. Then delete the lines you resolved.
 6. **Checks can fail.** For each check ask: if the behaviour were wrong, would this check go red? Is the `expect` neither stricter nor looser than the criterion?
 7. **Out of scope.** Things you do *not* want built must be listed, or the implementer may build them.
-8. **Header.** Change `Status: Draft (generated from ...)` to `Status: Accepted` when you are satisfied.
+8. **Overlaps with existing features.** Read the section of that name. For each `OVERLAP:` line decide which behaviour wins: `./<%sdlcDir%>/sdlc supersede FEAT-old --by FEAT-new [--ac AC-xxx]` retires the old criteria (commit the change to the old `prd.md`), `compatible: <why>` on the line says both can hold, or change this spec. `./<%sdlcDir%>/sdlc overlaps FEAT-xxx` must report nothing open; `implement` refuses until it does.
+9. **Header.** Change `Status: Draft (generated from ...)` to `Status: Accepted` when you are satisfied.
 
 ## Then
 

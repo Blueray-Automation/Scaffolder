@@ -11,6 +11,7 @@ The spec is the contract: whatever it says is what gets built and what "done" me
 - [ ] Unhappy paths, empty states and boundaries are there.
 - [ ] "Existing behaviour that must keep working" lists what this change could break, and each item is covered by a check or a named existing test.
 - [ ] Every check can fail: the named test exists (or will be written), the command really runs it, the expectation is not trivially true.
+- [ ] Every line under "Overlaps with existing features" is decided: `./<%sdlcDir%>/sdlc supersede FEAT-old --by FEAT-new [--ac AC-xxx]` (then commit the old `prd.md`), `compatible: <why>` on the line, or this spec changed. `./<%sdlcDir%>/sdlc overlaps FEAT-xxx` reports nothing open.
 - [ ] Every `ASSUMPTION:` and open question is answered or accepted on purpose.
 - [ ] Nothing is out of scope that should be in, and nothing is in that should not be.
 

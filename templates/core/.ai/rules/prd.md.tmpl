@@ -22,7 +22,16 @@ Every feature lives in `.ai/specs/FEAT-<nnn>-<slug>/` with `prd.md` and `accepta
 - One behaviour per criterion; split "and" sentences.
 - Always include: the unhappy paths (validation, not found, unauthorized), empty/boundary values, and idempotency where it applies.
 - No implementation words (no class or table names).
-- IDs are stable (`AC-001`...). Never renumber; retire by striking through, not deleting.
+- IDs are stable (`AC-001`...). Never renumber; retire by striking through, not deleting. A criterion that a newer feature replaces is retired with `./<%sdlcDir%>/sdlc supersede` (below).
+
+## When a new feature overlaps an existing one
+Two specs may not both describe the same behaviour: the old checks would fail the moment the new code lands, and the loop could never go green.
+- A new spec lists every overlap in a section `## Overlaps with existing features`, one line each: `- OVERLAP: FEAT-001 AC-002: <what collides>` (no AC ids = the whole feature), or `None.`. `./<%sdlcDir%>/sdlc spec` requires this section and sends a draft back if it misses an overlap the tool can see (the same request expecting different results, or the same test file).
+- A person decides each one, and `./<%sdlcDir%>/sdlc implement` refuses until they have:
+  - the new feature replaces the old criteria: `./<%sdlcDir%>/sdlc supersede FEAT-001 --by FEAT-002 [--ac AC-002]` writes `Status: Superseded by FEAT-002` (or `Superseded: AC-002 by FEAT-002`) into the old `prd.md`. Commit it. Those checks then show as SKIP, never as a pass.
+  - both can hold: add `compatible: <why>` to the OVERLAP line.
+  - or change the new spec so it no longer collides.
+- An agent never edits another feature's spec, never writes `compatible:` and never runs `supersede`. `./<%sdlcDir%>/sdlc overlaps` shows what is open.
 
 ## acceptance.json
 - Each check has `id`, `name`, `covers` (AC ids), `type` (`http` | `cmd` | `file`) and an `expect`/`run`.
