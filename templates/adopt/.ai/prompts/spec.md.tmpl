@@ -29,6 +29,7 @@ Read the code the document is about before you write: the criteria must describe
     and record the gap in the last section as a line starting with `ASSUMPTION:`.
   - Requirements that cannot be verified through a test, a command or a file (visual design, performance targets, process, policy) do **not** become
     criteria: list them under "Out of scope / not machine-verifiable" with their source.
+- Before that, the section **Overlaps with existing features** (see "Features that already exist" below).
 - Finish with a section **Assumptions & open questions**: every assumption, ambiguity or question for the document's author, one per line. Nothing is silently decided.
 - No `TODO(prd)` markers anywhere.
 
@@ -53,6 +54,22 @@ See `.ai/skills/write-fact-checks/SKILL.md`. In short:
   If no target is listed, the running app is not available to the checks: use `cmd` and `file` only.
 - Prefer a `cmd` check that runs a test **you name**. The developer agent will be told to write a test with exactly that name, so give it a precise, runnable filter.
 - Check ids are `CHK-001`, `CHK-002`, ... Do not weaken a check to make it easy: it must fail when the behaviour is wrong.
+
+## Features that already exist (read-only)
+
+{{existingSpecs}}
+
+Read these before you write anything. This repository already promises the behaviour above, and you may not change those specs.
+If the document describes the same screen, endpoint, command or behaviour as one of their criteria (in the same way or a different way),
+**do not quietly replace it, merge it, or write "replaces parts of FEAT-xxx"**. Record it so a person can decide which one wins:
+
+- prd.md gets a section `## Overlaps with existing features`, just before **Assumptions & open questions**, with one line per overlap:
+  `- OVERLAP: FEAT-001 AC-002, AC-003: <what collides: the old behaviour, the new one, and the AC ids here>` (leave out the AC ids only when the whole feature collides).
+- If nothing overlaps, the section is the single line `None.`
+- Never write `compatible:` on a line and never write `Superseded` anywhere: retiring a criterion, or deciding two can both hold, is the reviewer's call.
+- A criterion here whose source is one of theirs (`Source: FEAT-001 AC-008`) restates it: that is an overlap too.
+- The tool also compares your checks with theirs (the same request expecting different results, the same test file): an overlap it finds that you did not list sends the draft back.
+- Still write the new feature's criteria and checks in full, as the document wants them: the overlap lines make the conflict visible, they do not shrink the spec.
 
 ## Rules
 

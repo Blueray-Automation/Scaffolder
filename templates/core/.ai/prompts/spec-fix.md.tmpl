@@ -10,6 +10,7 @@ You drafted `{{specDir}}/prd.md` and `{{specDir}}/acceptance.json` from `{{sourc
 - Every `- **AC-xxx**` line in prd.md needs at least one check in acceptance.json (`covers`), and every check must cite criteria that exist in prd.md.
 - Check `type` is `http`, `cmd` or `file`. An `http` check's `target` must be one of: {{targets}}. Check ids must be unique.
 - Remove every `TODO(prd)` marker. Both files must be valid (acceptance.json must be valid JSON).
+- An overlap with an existing feature goes in prd.md's `## Overlaps with existing features` section as `- OVERLAP: FEAT-xxx AC-xxx: <what collides>` (or the single line `None.`), and must name a feature and criteria that exist. Never fix an overlap by editing another feature's spec, and never write `compatible:` or `Superseded`: that decision is the reviewer's.
 - Keep everything that is already correct. Do not drop requirements from the document to make validation pass.
 - If the problem is that the source document gives you nothing to base a criterion on, say so under **Assumptions & open questions** instead of inventing it.
 

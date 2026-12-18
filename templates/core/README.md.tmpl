@@ -161,6 +161,7 @@ installs any dependency the agent adds, then verifies and heals until green. It 
 The agent is `<%agentPreset%>`<%#agentConfigured%> (`<%agentCommand%>`)<%/agentConfigured%>; that is the project's default. See which AI agents are installed on your machine (and how to install the others) and pick one with `./<%sdlcDir%>/sdlc agent`; for one run add `--agent <name>`.
 Prefer a desktop app to a command-line tool? `./<%sdlcDir%>/sdlc agent claude-desktop` runs the Claude desktop app's own Claude Code unattended, and `handoff-claude`, `handoff-cursor` or `handoff-vscode` open that app on this project, copy the instruction and wait for you (press Enter when its agent is done: the checks and the verify loop then run as usual).
 FEAT-000 (hello world) is the worked example and is already built, so `implement` has nothing to write for it; `./<%sdlcDir%>/sdlc verify` proves it, and `implement` is for your own features (FEAT-001 onward).
+If a new spec describes behaviour an older feature already promises (a login screen both of them define, say), the draft lists it under **Overlaps with existing features** and `implement` waits for your decision: `./<%sdlcDir%>/sdlc supersede FEAT-001 --by FEAT-002 [--ac AC-001]` retires the old criteria (their checks then show as SKIP), or mark the overlap `compatible: <why>`. `./<%sdlcDir%>/sdlc overlaps` lists what is open.
 Add `--dry-run` to see the exact prompt and command without running anything. `./<%sdlcDir%>/sdlc feature FEAT-001` does the same and also ships (`--deploy <env>`).
 
 <%#hasDesign%>
