@@ -11,7 +11,7 @@ Standard library only (Python 3.9+). Configured by .ai/sdlc.json; see .ai/README
   verify    gates + facts, one pass, no agent (this is what CI runs)
   loop      verify -> heal -> verify ... until green, stuck, or out of budget
   spec      draft prd.md + acceptance.json from a requirements document (PDF, DOCX, Markdown, text) with your agent
-  implement turn a finished spec (prd.md + acceptance.json) into verified code with your agent
+  implement turn a finished spec (prd.md + acceptance.json) into verified code with your agent (--resume continues a run that was cut off)
   agent     see which AI agents are installed and choose one (command-line agents, the Claude desktop app, a desktop app you drive, or your own)
   feature   drive one feature through PRD -> Code -> Test (-> Deploy)
   sync      install dependencies, only if the manifests changed since the last install
@@ -2537,6 +2537,139 @@ def cmd_sync(cfg: dict, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+IN_PROGRESS = EVIDENCE / "implement-in-progress.json"  # ignored by git, like the rest of .ai/evidence/
+IN_PROGRESS_ENDINGS = {EXIT_FAIL: "failed", EXIT_HUMAN: "stopped for your input", EXIT_STUCK: "got stuck before it passed",
+                       EXIT_INTEGRITY: "stopped on an integrity violation"}
+
+
+def boot_id() -> str:
+    """Changes on every reboot (Linux only; elsewhere empty), so a process id recorded before a crash is never taken for a live one."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def process_alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":  # os.kill(pid, 0) would send CTRL_C_EVENT on Windows, so ask the kernel instead
+        import ctypes
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        got = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+        k32.CloseHandle(handle)
+        return bool(got) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def read_in_progress() -> dict | None:
+    """The `implement` run that started writing code and has not passed yet (cut off, stuck, or waiting for answers), if any."""
+    try:
+        data = json.loads(IN_PROGRESS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and re.fullmatch(r"FEAT-\d+", str(data.get("feature", ""))) else None
+
+
+def in_progress_alive(data: dict) -> bool:
+    """Is the run that wrote this record still going? Only a run that has not ended, on this machine, since its last boot, can be."""
+    if data.get("ended") or data.get("pid") == os.getpid() or data.get("host") != platform.node():
+        return False
+    if data.get("boot") and boot_id() and data["boot"] != boot_id():
+        return False
+    return process_alive(data.get("pid"))
+
+
+def in_progress_ending(data: dict) -> str:
+    return data.get("ended") or "was cut off before it finished (the session ended, or the machine stopped)"
+
+
+def write_in_progress(fid: str, spec_dir: Path, run: "Run", base: str, earlier: dict | None) -> None:
+    data = {"feature": fid, "specDir": rel(spec_dir), "base": (earlier or {}).get("base") or base, "run": run.id,
+            "started": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "pid": os.getpid(), "host": platform.node(), "boot": boot_id()}
+    try:
+        IN_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+        IN_PROGRESS.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass  # a record that cannot be written only costs the resume hint, never the run
+
+
+def end_in_progress(fid: str, code: int) -> int:
+    """A run that passed leaves nothing to resume; any other ending is recorded, so the next run can offer to continue its work."""
+    data = read_in_progress()
+    if data is None or data.get("feature") != fid:
+        return code
+    try:
+        if code == EXIT_OK:
+            IN_PROGRESS.unlink()
+        else:
+            data["ended"] = IN_PROGRESS_ENDINGS.get(code, f"ended with exit code {code}")
+            IN_PROGRESS.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return code
+
+
+def resume_base_commit(earlier: dict | None) -> str:
+    """The commit the unfinished work started from: the recorded one if git still has it, otherwise HEAD."""
+    base = (earlier or {}).get("base") or ""
+    if base and re.fullmatch(r"[0-9a-f]{7,64}", base) and git("cat-file", "-t", base) == "commit":
+        return base
+    return git("rev-parse", "HEAD")
+
+
+def resume_changes(base: str, spec_dir: Path) -> list:
+    """`M path` lines: what changed since the unfinished work started (commits made since, edits, new files), not the spec or evidence."""
+    if not (ROOT / ".git").exists():
+        return []
+    skip = (rel(spec_dir).rstrip("/") + "/", ".ai/evidence/")
+    out = []
+    for line in (git("diff", "--name-status", base) if base else "").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and not parts[-1].startswith(skip):
+            out.append(f"{parts[0][0]} {parts[-1]}")
+    for name in git("ls-files", "--others", "--exclude-standard").splitlines():
+        if name and not name.startswith(skip):
+            out.append(f"A {name}")
+    return out
+
+
+def resume_section(base: str, spec_dir: Path) -> str:
+    changes = resume_changes(base, spec_dir)
+    if not (ROOT / ".git").exists():
+        changes_unknown = ["This is not a git repository, so which files it changed is not known: look at the code for this feature first,",
+                           "keep what is right and finish what is missing. Do not start over."]
+    else:
+        changes_unknown = []
+    head = ["## Resuming unfinished work", "",
+            "An earlier run of this same task stopped before it finished (the session ended, the machine stopped, or it was waiting for answers).",
+            "Its work is still here, uncommitted."]
+    if changes_unknown:
+        return "\n".join(head + changes_unknown)
+    if not changes:
+        return "\n".join(head + ["No file outside the spec changed before it stopped, so do the whole task."])
+    shown = changes[:80]
+    lines = head + [f"These files changed since it started (from commit `{base[:12]}`; M modified, A added, D deleted):", ""]
+    lines += [f"- {ln[0]} `{ln[2:]}`" for ln in shown]
+    if len(changes) > len(shown):
+        lines.append(f"- ... and {len(changes) - len(shown)} more (`git status` lists them)")
+    lines += ["",
+              "Continue from this work: read these files first, keep what is right, finish what is missing and fix what is broken.",
+              "Do not start over, and do not revert, delete or rewrite this work unless it is wrong. Some of it may be half-written and",
+              "fail to build or test; that is expected, and finishing it is part of the task."]
+    return "\n".join(lines)
+
+
 def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
     """Spec in, verified code out: validate the spec, set up, baseline, run the agent, sync deps, verify + heal."""
     specs_dir = cfg["facts"]["specsDir"]
@@ -2580,13 +2713,46 @@ def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
     # 3. the agent's changes must be reviewable: start from a clean tree (only the spec may be uncommitted)
     if not (ROOT / ".git").exists():
         say(warn("  not a git repository: the agent's changes cannot be reviewed or reverted easily (run `git init` first)"))
+    #    ...unless an earlier run of this feature was cut off (the machine froze, the session ended): its work is what is uncommitted
+    earlier = read_in_progress()
+    if earlier and not args.dry_run and in_progress_alive(earlier):
+        say(bad(f"`implement {earlier.get('feature')}` is still running in this project (process {earlier.get('pid')}, started {earlier.get('started', '?')})."))
+        say("Wait for it to finish: two agents writing to the same files would undo each other's work.")
+        say(f"If it is not running any more, delete {rel(IN_PROGRESS)} and run this again.")
+        return EXIT_HUMAN
     dirty = dirty_files(spec_dir)
-    if dirty and not args.allow_dirty:
+    resume_base = None
+    if args.resume:
+        if earlier and earlier.get("feature") != fid:
+            say(bad(f"The run that was cut off was `implement {earlier.get('feature')}`, not {fid}: its work is what is uncommitted."))
+            say(f"  continue it:   ./<%sdlcDir%>/sdlc implement {earlier.get('feature')} --resume")
+            say(f"  or set it aside (commit or stash it), then run `./<%sdlcDir%>/sdlc implement {fid}` without --resume.")
+            return EXIT_HUMAN
+        resume_base = resume_base_commit(earlier)
+        if earlier:
+            say(ok(f"  resuming the run of {fid} that {in_progress_ending(earlier)} (started {earlier.get('started', '?')})"))
+        else:
+            say(warn(f"  no earlier run of {fid} is recorded here: every uncommitted change outside its spec is treated as its unfinished work"))
+        say(dim(f"  {len(resume_changes(resume_base, spec_dir))} file(s) changed since it started; the agent is told to continue from them, not start over"))
+    elif dirty and not args.allow_dirty:
         say(bad("You have uncommitted changes outside this feature's spec:"))
         for line in dirty[:15]:
             say(f"  {line}")
-        say("Commit or stash them first so you can review exactly what the agent changes (or pass --allow-dirty).")
+        if earlier and earlier.get("feature") == fid:
+            say(warn(f"\nThey are probably the work of the last `implement {fid}`, which {in_progress_ending(earlier)} (started {earlier.get('started', '?')})."))
+            say(f"Continue from where it stopped, keeping that work:   ./<%sdlcDir%>/sdlc implement {fid} --resume")
+            say("Or commit or stash them to start over from a clean tree.")
+        elif earlier:
+            say(warn(f"\nThey are probably the work of `implement {earlier.get('feature')}`, which {in_progress_ending(earlier)} (started {earlier.get('started', '?')})."))
+            say(f"Continue that one first (./<%sdlcDir%>/sdlc implement {earlier.get('feature')} --resume), or commit or stash them.")
+        else:
+            say("Commit or stash them first so you can review exactly what the agent changes (or pass --allow-dirty).")
+            say(f"If they are an unfinished earlier attempt at {fid} (the session ended or the machine froze), keep them and continue it:"
+                f"   ./<%sdlcDir%>/sdlc implement {fid} --resume")
         return EXIT_HUMAN
+    elif earlier and earlier.get("feature") == fid and resume_base_commit(earlier) != git("rev-parse", "HEAD"):
+        say(warn(f"  note: the last run of {fid} {in_progress_ending(earlier)}, and commits were made since. If they hold its work, "
+                 f"`--resume` tells the agent to continue it instead of starting over."))
 
     run = Run(f"implement-{fid}")
     # 4. toolchain: install what is missing, so nobody runs `setup` by hand first
@@ -2594,7 +2760,10 @@ def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
         return EXIT_FAIL
 
     # 5. baseline: a red start would blame the agent for problems that were already there
-    if not args.skip_baseline and not args.dry_run:
+    #    (not when resuming: half-written work is expected to fail, and it is this feature's own)
+    if args.resume and not args.skip_baseline and not args.dry_run:
+        say(dim("  baseline skipped: resuming, so the unfinished work already in the tree may fail the gates until it is done"))
+    if not args.skip_baseline and not args.dry_run and not args.resume:
         say(c("\n== baseline (gates, before the agent starts) ==", "1"))
         base_args = argparse.Namespace(stage=None, only=None, keep_going=False)
         base, _ = run_verify(cfg, "baseline", base_args, with_facts=False)
@@ -2624,6 +2793,8 @@ def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
         "designReferences": design_references_text(spec_dir),
         "apiReferences": api_references_text(cfg) if cfg.get("api") else "",
     })
+    if args.resume:
+        prompt += "\n\n" + resume_section(resume_base, spec_dir)
     for path, state in context_state(cfg):
         if state == "draft":
             say(warn(f"  note: {path} is still an unreviewed draft; the agent will use it, so read it soon (./<%sdlcDir%>/sdlc doctor)"))
@@ -2642,11 +2813,13 @@ def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
     guarded_before = snapshot(integ["guarded"])
     head = git("rev-parse", "HEAD")
     work_before = work_fingerprint()
+    # from here until the loop passes the tree holds this feature's unfinished work: record that, so a run that is cut off can be resumed
+    write_in_progress(fid, spec_dir, run, resume_base or head, earlier if args.resume else None)
     code = run_agent(cfg, agent, prompt, f"implement-{fid}", run.dir)
     blocker = agent_blocker(run.dir, f"implement-{fid}", code)
     if blocker:
         explain_blocker(agent, blocker)
-        return EXIT_HUMAN
+        return end_in_progress(fid, EXIT_HUMAN)
     if code != 0:
         say(warn(f"  the agent exited with {code}; verification below decides whether the work is complete"))
     if git("rev-parse", "HEAD") != head:
@@ -2658,33 +2831,37 @@ def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
             say(bad(f"  - {v}"))
         say("The spec and the gate config belong to you, not the agent. Revert them (git checkout -- <path>) and run again.")
         (run.dir / "integrity-violation.md").write_text("\n".join(violations), encoding="utf-8")
-        return EXIT_INTEGRITY
+        return end_in_progress(fid, EXIT_INTEGRITY)
     guard_changes = changed(guarded_before, snapshot(integ["guarded"]))
     if guard_changes:
         say(warn("  the agent changed files that define what is checked (lint, types, tests, contract). Review them: " + ", ".join(guard_changes)))
     if questions.exists() and questions.read_text(encoding="utf-8").strip():
         say(bad("\nThe agent could not proceed without answers from you:"))
         say(questions.read_text(encoding="utf-8").strip())
-        say("\nClarify the PRD / acceptance.json, then run this again.")
-        return EXIT_HUMAN
+        say(f"\nClarify the PRD / acceptance.json, then continue with `./<%sdlcDir%>/sdlc implement {fid} --resume` (its work so far is kept).")
+        return end_in_progress(fid, EXIT_HUMAN)
 
     # 8. dependencies the agent added are installed even if it forgot to
     if not ensure_installed(cfg, run):
-        return EXIT_FAIL
+        return end_in_progress(fid, EXIT_FAIL)
 
     # 9. prove it: verify, and heal with the same agent until green, stuck, or out of budget
     args.focus = fid
-    result = cmd_loop(cfg, args)
+    result = end_in_progress(fid, cmd_loop(cfg, args))
 
     say(c("\n== what changed (nothing is committed) ==", "1"))
     say(git("status", "--short") or "(no changes)")
     if result == EXIT_OK:
-        if work_before is not None and work_fingerprint() == work_before and git("rev-parse", "HEAD") == head:
+        if args.resume and work_before is not None and work_fingerprint() == work_before and git("rev-parse", "HEAD") == head:
+            say(ok(f"\n{fid} passes: the run that was cut off had already finished the work, so this one changed nothing. Review with `git diff`, then commit."))
+        elif work_before is not None and work_fingerprint() == work_before and git("rev-parse", "HEAD") == head:
             say(warn(f"\n{fid} passes, but this run changed no file: the code that was already here satisfies its spec, so there was nothing to write."))
             say("If you expected new code, the spec may only describe behaviour that already exists: compare prd.md with the code and add what is missing.")
         else:
             say(ok(f"\n{fid} is implemented and verified. Review with `git diff`, then commit and open a PR."))
         say(f"Evidence: .ai/evidence/latest/report.md")
+    elif git("status", "--porcelain"):
+        say(dim(f"\nThe work so far is kept. Once you have dealt with the above, `./<%sdlcDir%>/sdlc implement {fid} --resume` continues from it."))
     return result
 
 
@@ -5540,6 +5717,7 @@ def build_parser() -> argparse.ArgumentParser:
     ft.add_argument("--agent")
     ft.add_argument("--allow-dirty", action="store_true")
     ft.add_argument("--skip-baseline", action="store_true")
+    ft.add_argument("--resume", action="store_true", help="continue an earlier implement of this feature that was cut off")
     common(ft, facts=False)
     im = sub.add_parser("implement")
     im.add_argument("name", help="FEAT-001 or its slug; its prd.md and acceptance.json must be finished")
@@ -5548,6 +5726,8 @@ def build_parser() -> argparse.ArgumentParser:
     im.add_argument("--allow-dirty", action="store_true", help="proceed with uncommitted changes outside the spec")
     im.add_argument("--skip-baseline", action="store_true", help="do not run the gates before the agent starts")
     im.add_argument("--dry-run", action="store_true", help="validate, write the prompt, print the agent command; run nothing")
+    im.add_argument("--resume", action="store_true",
+                    help="continue an earlier run that was cut off: keep its uncommitted work, skip the baseline, tell the agent to finish it")
     common(im)
     sp = sub.add_parser("spec")
     sp.add_argument("source", help="requirements document: .pdf, .docx, .md or .txt")
@@ -5616,7 +5796,7 @@ def main(argv: list | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = load_config()
     for name, default in (("runtime", None), ("no_runtime", False), ("base_url", None), ("provides", None), ("feature", None),
-                           ("allow_dirty", False), ("skip_baseline", False), ("dry_run", False), ("agent", None), ("max", None)):
+                           ("allow_dirty", False), ("skip_baseline", False), ("resume", False), ("dry_run", False), ("agent", None), ("max", None)):
         if not hasattr(args, name):
             setattr(args, name, default)
     try:
