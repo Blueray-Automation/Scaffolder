@@ -18,6 +18,8 @@ Standard library only (Python 3.9+). Configured by .ai/sdlc.json; see .ai/README
   onboard   adopted projects: an agent drafts a map of the repository and its conventions; the tool checks every path and command it cites
   baseline  adopted projects: record which gates pass today (--tighten locks in gates that now pass)
   new       create an empty feature spec from the template, by NAME (new user-login); for a document use `spec`
+  supersede retire an old feature's criteria in favour of a newer one (supersede FEAT-001 --by FEAT-002 [--ac AC-001]); a person's decision
+  overlaps  read-only: where two features describe the same behaviour, and which overlaps still need that decision
   deploy    deploy an image tag to an environment, then verify facts there
   secrets   scan the working tree for committed secrets
   design    check (or `design sync`: regenerate) the files built from the design tokens in .ai/design/tokens.json; `design import` brings in a design (PDF, image, Figma link)
@@ -38,6 +40,7 @@ import hashlib
 import json
 import os
 import platform
+import posixpath
 import re
 import shlex
 import shutil
@@ -690,6 +693,18 @@ class Runtime:
 
 AC_LINE = re.compile(r"^\s*[-*]\s+\*\*(AC-\d+)\*\*\s*(.*)$", re.M)
 UI_SECTION = re.compile(r"^#{2,3}[ \t]+(?:[0-9]+\.[ \t]*)?UI[ \t]*(?:&|and)[ \t]*design\b", re.I | re.M)
+# A person retires criteria with `sdlc supersede`, which writes one of these into the OLD spec's prd.md:
+#   Status: Superseded by FEAT-002            the whole feature
+#   Superseded: AC-001, AC-003 by FEAT-002    only these criteria
+SUPERSEDED_ALL = re.compile(r"^Status:[ \t]*Superseded[ \t]+by[ \t]+(FEAT-\d+)", re.I | re.M)
+SUPERSEDED_SOME = re.compile(r"^Superseded:[ \t]*((?:AC-\d+[ \t,]*)+?)[ \t]*by[ \t]+(FEAT-\d+)[ \t]*$", re.I | re.M)
+# A drafted spec says where it touches features that already exist, in its own section:
+#   - OVERLAP: FEAT-001 AC-002, AC-003: <what collides>      (no AC ids = the whole feature)
+#   - OVERLAP: FEAT-001 AC-004: compatible: <why both can hold>
+OVERLAP_SECTION = re.compile(r"^#{2,3}[ \t]+(?:[0-9]+\.[ \t]*)?Overlaps?[ \t]+with[ \t]+existing[ \t]+features\b", re.I | re.M)
+OVERLAP_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?OVERLAP:[ \t]*(FEAT-\d+)((?:[ \t]*,?[ \t]*AC-\d+)*)(.*)$", re.M)
+SOURCE_CITE = re.compile(r"(FEAT-\d+)((?:[ \t,]*(?:and[ \t]+)?AC-\d+)+)", re.I)
+TEST_FILE = re.compile(r"[\w./\\-]+(?:_test\.dart|\.test\.[cm]?[jt]sx?|\.spec\.[cm]?[jt]sx?|(?:^|[/\\])test_[\w-]+\.py|_test\.py)")
 
 
 def load_specs(cfg: dict) -> list:
@@ -697,10 +712,24 @@ def load_specs(cfg: dict) -> list:
     specs = []
     for d in sorted(p for p in specs_dir.iterdir() if p.is_dir() and not p.name.startswith("_")) if specs_dir.is_dir() else []:
         spec = {"feature": d.name.split("-", 2)[0] + "-" + d.name.split("-", 2)[1] if d.name.startswith("FEAT-") else d.name,
-                "dir": d, "acs": {}, "checks": [], "errors": []}
+                "dir": d, "acs": {}, "checks": [], "errors": [], "superseded": {}, "supersededBy": None, "title": "", "status": ""}
         prd, acc = d / "prd.md", d / "acceptance.json"
         if prd.exists():
-            spec["acs"] = {m.group(1): m.group(2).strip() for m in AC_LINE.finditer(prd.read_text(encoding="utf-8"))}
+            text = prd.read_text(encoding="utf-8")
+            spec["acs"] = {m.group(1): m.group(2).strip() for m in AC_LINE.finditer(text)}
+            title = re.search(r"^#\s+(?:FEAT-\d+\s*[:–—-]\s*)?(.+)$", text, re.M)
+            spec["title"] = title.group(1).strip() if title else ""
+            status = re.search(r"^Status:[ \t]*(.+)$", text, re.M)
+            spec["status"] = status.group(1).strip() if status else ""
+            whole = SUPERSEDED_ALL.search(text)
+            if whole:
+                spec["supersededBy"] = whole.group(1).upper()
+                spec["superseded"] = {ac: spec["supersededBy"] for ac in spec["acs"]}
+            for m in SUPERSEDED_SOME.finditer(text):
+                for ac in re.findall(r"AC-\d+", m.group(1)):
+                    if ac not in spec["acs"]:
+                        spec["errors"].append(f"prd.md supersedes {ac}, which it does not define")
+                    spec["superseded"].setdefault(ac, m.group(2).upper())
             if "TODO(prd)" in prd.read_text(encoding="utf-8"):
                 spec["errors"].append("prd.md still contains TODO(prd) placeholders: the PRD is not finished")
             if (cfg.get("design") or {}).get("enforce") and not UI_SECTION.search(prd.read_text(encoding="utf-8")):
@@ -748,6 +777,187 @@ def traceability(spec: dict, targets: set | None = None) -> tuple:
         if ac not in covered:
             errors.append(f"{ac} has no check: an unverified requirement is not done")
     return (not errors), errors
+
+
+# --------------------------------------------------------------------------- overlaps between features
+#
+# Two specs can describe the same behaviour in two different ways (a login screen that a scaffold's FEAT-001 shows with a
+# username, and a later PRD that wants an email). The agent may not edit another feature's spec, so left alone it can only
+# write a new spec that "replaces parts of" the old one, and both stay in force: the old checks fail as soon as the new code
+# lands and the loop can never go green. Instead, every drafted spec says where it overlaps an existing one, the tool looks
+# for overlaps the draft did not mention, and `implement` waits until a person has decided: retire the old criteria
+# (`sdlc supersede`) or mark the overlap compatible.
+
+
+def check_superseded(spec: dict, chk: dict) -> str | None:
+    """The feature(s) that retired every criterion this check proves; None while it still proves a criterion in force."""
+    covers = chk.get("covers") or []
+    if not covers or any(ac not in spec["superseded"] for ac in covers):
+        return None
+    return ", ".join(sorted({spec["superseded"][ac] for ac in covers}))
+
+
+def check_touches(chk: dict) -> dict:
+    """What a check exercises, for comparing features: the request it sends (and what it expects back) and the test files it runs."""
+    out: dict = {"http": None, "files": set()}
+    if chk.get("type") == "http":
+        path = str(chk.get("path", "")).split("?", 1)[0].rstrip("/") or "/"
+        out["http"] = (str(chk.get("target", "")), str(chk.get("method", "GET")).upper(), path,
+                       json.dumps({"body": chk.get("body"), "headers": chk.get("headers")}, sort_keys=True), json.dumps(chk.get("expect"), sort_keys=True))
+    elif chk.get("type") == "cmd":
+        cwd = str(chk.get("cwd") or ".")
+        for f in TEST_FILE.findall(str(chk.get("run", "")).replace("::", " ")):
+            out["files"].add(posixpath.normpath(posixpath.join(cwd.replace("\\", "/"), f.replace("\\", "/"))))
+    return out
+
+
+def touches_summary(spec: dict) -> list:
+    """Endpoints and test files a spec's live checks use, for the drafting prompt."""
+    seen: list = []
+    for chk in spec["checks"]:
+        if check_superseded(spec, chk):
+            continue
+        t = check_touches(chk)
+        for item in ([f"{t['http'][1]} {t['http'][2]} ({t['http'][0]})"] if t["http"] else []) + sorted(t["files"]):
+            if item not in seen:
+                seen.append(item)
+    return seen
+
+
+def detect_overlaps(spec: dict, specs: list) -> dict:
+    """Overlaps found mechanically: {other feature: (its criteria involved, reasons)}. Only checks still in force are compared."""
+    found: dict = {}
+    mine = [(chk, check_touches(chk)) for chk in spec["checks"] if not check_superseded(spec, chk)]
+    for other in specs:
+        if other["dir"] == spec["dir"] or other["feature"] == spec["feature"]:
+            continue
+        for ochk in other["checks"]:
+            if check_superseded(other, ochk):
+                continue
+            theirs = check_touches(ochk)
+            for chk, t in mine:
+                reason = None
+                if t["http"] and theirs["http"] and t["http"][:4] == theirs["http"][:4] and t["http"][4] != theirs["http"][4]:
+                    reason = f"{t['http'][1]} {t['http'][2]} with the same request expects different results ({chk.get('id')} vs {ochk.get('id')})"
+                elif t["files"] & theirs["files"]:
+                    reason = f"both run {sorted(t['files'] & theirs['files'])[0]} ({chk.get('id')} vs {ochk.get('id')})"
+                if reason:
+                    acs, reasons = found.setdefault(other["feature"], (set(), []))
+                    acs.update(a for a in ochk.get("covers", []) if a in other["acs"])
+                    if reason not in reasons:
+                        reasons.append(reason)
+    # a criterion that names another feature's criterion as its source restates it: both would be in force
+    by_id = {s["feature"]: s for s in specs if s["dir"] != spec["dir"]}
+    for ac, text in spec["acs"].items():
+        source = text[text.find("Source:"):] if "Source:" in text else ""
+        for fid, tail in SOURCE_CITE.findall(source):
+            other = by_id.get(fid.upper())
+            cited = [a for a in re.findall(r"AC-\d+", tail) if other and a in other["acs"] and a not in other["superseded"]]
+            if cited:
+                acs, reasons = found.setdefault(other["feature"], (set(), []))
+                acs.update(cited)
+                reason = f"{ac} here cites {other['feature']} {', '.join(cited)} as its source"
+                if reason not in reasons:
+                    reasons.append(reason)
+    return found
+
+
+def overlap_report(spec: dict, specs: list) -> dict:
+    """Everything about a spec's overlaps with other features.
+
+    malformed:  OVERLAP lines that name a feature or criterion that does not exist
+    undeclared: overlaps the tool found that the PRD does not list
+    unresolved: listed overlaps whose old criteria are still in force and that nobody marked compatible
+    declared:   (feature, criteria, compatible) for every OVERLAP line
+    """
+    by_id = {s["feature"]: s for s in specs}
+    out: dict = {"malformed": [], "undeclared": [], "unresolved": [], "declared": []}
+    prd = spec["dir"] / "prd.md"
+    text = prd.read_text(encoding="utf-8") if prd.exists() else ""
+    listed: dict = {}
+    for m in OVERLAP_LINE.finditer(text):
+        fid, acs, rest = m.group(1).upper(), re.findall(r"AC-\d+", m.group(2)), m.group(3)
+        other = by_id.get(fid)
+        if fid == spec["feature"]:
+            out["malformed"].append(f"OVERLAP names {fid}, the feature itself: list the other feature it collides with")
+            continue
+        if other is None:
+            out["malformed"].append(f"OVERLAP names {fid}, which does not exist under {rel(spec['dir'].parent)}/")
+            continue
+        unknown = [a for a in acs if a not in other["acs"]]
+        if unknown:
+            out["malformed"].append(f"OVERLAP names {fid} {', '.join(unknown)}, which {fid} does not define (it has {', '.join(other['acs']) or 'no criteria'})")
+        acs = [a for a in acs if a in other["acs"]] or ([] if unknown else list(other["acs"]))
+        compatible = bool(re.search(r"\bcompatible\s*:", rest, re.I))
+        out["declared"].append((fid, acs, compatible))
+        listed.setdefault(fid, set()).update(acs)
+        live = [a for a in acs if a not in other["superseded"]]
+        if live and not compatible:
+            out["unresolved"].append(f"{fid} {', '.join(live)} ({other['title'] or other['dir'].name}) is still in force and collides with this spec")
+    for fid, (acs, reasons) in detect_overlaps(spec, specs).items():
+        left = sorted(a for a in acs if a not in by_id[fid]["superseded"] and a not in listed.get(fid, set()))
+        if left:
+            out["undeclared"].append(f"{spec['feature']} and {fid} {', '.join(left)} overlap ({'; '.join(reasons[:2])}), but prd.md lists no OVERLAP for it")
+    return out
+
+
+def overlap_section_problems(spec: dict) -> list:
+    """A drafted PRD must say where it overlaps existing features, even when the answer is 'None.'."""
+    prd = spec["dir"] / "prd.md"
+    text = prd.read_text(encoding="utf-8") if prd.exists() else ""
+    head = OVERLAP_SECTION.search(text)
+    if not head:
+        return ["prd.md has no 'Overlaps with existing features' section: add it (write 'None.' under it when nothing overlaps)"]
+    nxt = re.search(r"^#{1,3}[ \t]", text[head.end():], re.M)
+    body = text[head.end(): head.end() + nxt.start()] if nxt else text[head.end():]
+    if not OVERLAP_LINE.search(body) and not re.search(r"^\s*None\b", body, re.I | re.M):
+        return ["the 'Overlaps with existing features' section is empty: list each overlap as an `- OVERLAP: FEAT-xxx AC-xxx: ...` line, or write 'None.'"]
+    return []
+
+
+def overlap_blockers(spec: dict, specs: list) -> list:
+    report = overlap_report(spec, specs)
+    return report["malformed"] + report["undeclared"] + report["unresolved"]
+
+
+def explain_overlaps(fid: str, problems: list) -> None:
+    say(bad(f"{fid} overlaps a feature that is still in force:"))
+    for p in problems:
+        say(f"  - {p}")
+    say("Two specs cannot both describe the same behaviour: the old checks would fail as soon as the new code lands. Decide which one wins:")
+    say(f"  - the new spec replaces it:  ./<%sdlcDir%>/sdlc supersede FEAT-xxx --by {fid} [--ac AC-001,AC-002]   then commit the change to .ai/specs")
+    say(f"  - both can hold:             add `compatible: <why>` to that OVERLAP line in {fid}'s prd.md")
+    say(f"  - the new spec is wrong:     change {fid}'s prd.md and acceptance.json so they no longer collide")
+    say(f"See them all with: ./<%sdlcDir%>/sdlc overlaps {fid}")
+
+
+def existing_specs_text(specs: list, exclude: Path | None, limit: int = 15000) -> str:
+    """The features already in the repository, for the agent drafting a new spec."""
+    blocks = []
+    for s in specs:
+        if s["dir"] == exclude:
+            continue
+        lines = [f"- `{s['feature']}` {s['title'] or s['dir'].name} (`{rel(s['dir'])}/`)" + (f", Status: {s['status']}" if s["status"] else "")]
+        if s["supersededBy"]:
+            lines.append(f"  - retired: superseded by {s['supersededBy']}, nothing in it is in force")
+        else:
+            for ac, ac_text in s["acs"].items():
+                retired = f" (retired: superseded by {s['superseded'][ac]})" if ac in s["superseded"] else ""
+                lines.append(f"  - {ac}{retired}: {ac_text[:240]}")
+            touched = touches_summary(s)
+            if touched:
+                lines.append(f"  - its checks use: {'; '.join(touched[:12])}")
+        blocks.append("\n".join(lines))
+    if not blocks:
+        return "(none: this is the first feature)"
+    text, shown = "", 0
+    for b in blocks:
+        if len(text) + len(b) > limit:
+            text += f"\n- ... {len(blocks) - shown} more: read their prd.md under `{rel(specs[0]['dir'].parent)}/`"
+            break
+        text += ("\n" if text else "") + b
+        shown += 1
+    return text
 
 
 def match(expected, actual, path: str = "$") -> list:
@@ -900,7 +1110,11 @@ def run_facts(cfg: dict, run: Run, opts: argparse.Namespace) -> list:
                 needs.add(chk.get("target", ""))
             missing = sorted(n for n in needs if n and n not in provides)
             t0 = time.time()
-            if deployed and chk.get("type") in ("cmd", "file"):
+            retired_by = check_superseded(spec, chk)
+            if retired_by:
+                # a person retired these criteria (`sdlc supersede`): not run, and never counted as a pass
+                item.update(status="skip", notApplicable=True, detail=f"retired: every criterion it proves is superseded by {retired_by}")
+            elif deployed and chk.get("type") in ("cmd", "file"):
                 item.update(status="skip", notApplicable=True, detail="build-time check (repository), not applicable to a deployed environment")
             elif missing:
                 item.update(status="skip", detail=f"needs {', '.join(missing)}, not provided by this runtime ({mode})")
@@ -919,7 +1133,7 @@ def run_facts(cfg: dict, run: Run, opts: argparse.Namespace) -> list:
             run.add(item)
             show(item)
 
-    needs_runtime = any(ch.get("type") == "http" or ch.get("needs") for _s, ch in runnable)
+    needs_runtime = any((ch.get("type") == "http" or ch.get("needs")) and not check_superseded(s, ch) for s, ch in runnable)
     if opts.no_runtime or mode == "none" or not needs_runtime:
         if opts.no_runtime:
             # Explicit --base-url means "only these targets exist" (e.g. a deployed environment).
@@ -2046,6 +2260,7 @@ def cmd_spec(cfg: dict, args: argparse.Namespace) -> int:
         "targets": targets, "questionsFile": rel(questions),
         "apiReferences": api_references_text(cfg, [api_label(g) if re.match(r"https?://", g) else Path(g).name for g in api_sources_given] if args.dry_run else None) if cfg.get("api") else "",
         "designReferences": design_references_text(planned, [api_label(g) if re.match(r"https?://", g) else Path(g).name for g in design_given] if args.dry_run else None),
+        "existingSpecs": existing_specs_text(load_specs(cfg), planned),
     }
     prompt = render_prompt(cfg["agent"]["prompts"]["spec"], values)
     if args.dry_run:
@@ -2102,8 +2317,17 @@ def cmd_spec(cfg: dict, args: argparse.Namespace) -> int:
             say(bad("\nThe agent could not draft a spec:"))
             say(questions.read_text(encoding="utf-8").strip())
             return EXIT_HUMAN
-        spec = next((sp for sp in load_specs(cfg) if sp["dir"] == spec_dir), None)
+        all_specs = load_specs(cfg)
+        spec = next((sp for sp in all_specs if sp["dir"] == spec_dir), None)
         good, errors = traceability(spec, targets_set) if spec else (False, ["the spec folder disappeared"])
+        if spec:
+            # the draft must say where it touches existing features; deciding which one wins stays with the person
+            report = overlap_report(spec, all_specs)
+            # the section only has something to say when another feature of the person's own is in force (not the worked example);
+            # overlaps the tool itself finds are reported either way
+            others = [s for s in all_specs if s["dir"] != spec_dir and s["feature"] != EXAMPLE_FEATURE and not s["supersededBy"]]
+            extra = (overlap_section_problems(spec) if others else []) + report["malformed"] + report["undeclared"]
+            errors, good = errors + extra, good and not extra
         if good:
             break
         say(warn(f"  the draft is not valid yet ({len(errors)} problem(s)):"))
@@ -2123,10 +2347,21 @@ def cmd_spec(cfg: dict, args: argparse.Namespace) -> int:
     assumptions = len(re.findall(r"ASSUMPTION", prd_text))
     say(ok(f"\nDraft ready: {rel(spec_dir)}/"))
     say(f"  {len(spec['acs'])} acceptance criteria, {len(spec['checks'])} checks, {assumptions} assumption(s) for you to confirm")
+    all_specs = load_specs(cfg)
+    spec = next((sp for sp in all_specs if sp["dir"] == spec_dir), spec)
+    unresolved = overlap_report(spec, all_specs)["unresolved"]
     say(warn("This is a DRAFT written by an AI. Read it before anyone implements it (skill: .ai/skills/review-spec):"))
     say(f"  1. compare {rel(spec_dir / 'prd.md')} and acceptance.json with {src.name} (each criterion cites its source)")
     say("  2. confirm or change every ASSUMPTION and answer the open questions, then set `Status: Accepted`")
-    say(f"  3. ./<%sdlcDir%>/sdlc implement {values['feature']}")
+    if unresolved:
+        say(warn(f"  3. {values['feature']} overlaps features that are still in force; decide which one wins before implementing:"))
+        for p in unresolved:
+            say(f"       - {p}")
+        say(f"     retire the old criteria with ./<%sdlcDir%>/sdlc supersede FEAT-xxx --by {values['feature']} [--ac AC-001,...],")
+        say("     or add `compatible: <why>` to the OVERLAP line, or change the draft (./<%sdlcDir%>/sdlc overlaps shows them all)")
+        say(f"  4. ./<%sdlcDir%>/sdlc implement {values['feature']}")
+    else:
+        say(f"  3. ./<%sdlcDir%>/sdlc implement {values['feature']}")
     return EXIT_OK
 
 
@@ -2571,6 +2806,14 @@ def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
         say("Finish prd.md and acceptance.json (skills: .ai/skills/write-prd, write-fact-checks), then run this again.")
         return EXIT_HUMAN
     say(ok(f"  spec ok: {len(spec['acs'])} acceptance criteria, {len(spec['checks'])} checks, every criterion covered"))
+    if spec["supersededBy"]:
+        say(bad(f"{fid} is superseded by {spec['supersededBy']}: its criteria are retired, so there is nothing to implement. Implement {spec['supersededBy']} instead."))
+        return EXIT_HUMAN
+    # 1b. two specs may not both describe the same behaviour: a person decides which one wins before an agent builds either
+    problems = overlap_blockers(spec, load_specs(cfg))
+    if problems:
+        explain_overlaps(fid, problems)
+        return EXIT_HUMAN
 
     # 2. an agent must be configured and installed
     agent, problem = require_agent(cfg, args, "write the code")
@@ -2984,6 +3227,109 @@ def find_spec(cfg: dict, ref: str) -> Path | None:
         if ref in (p.name, p.name.split("-", 2)[0] + "-" + p.name.split("-", 2)[1], p.name.split("-", 2)[2]):
             return p
     return None
+
+
+def cmd_supersede(cfg: dict, args: argparse.Namespace) -> int:
+    """A person retires an old feature's criteria in favour of a newer feature: the old checks stop running (shown as SKIP)."""
+    old_dir, new_dir = find_spec(cfg, args.name), find_spec(cfg, args.by)
+    for ref, found in ((args.name, old_dir), (args.by, new_dir)):
+        if found is None:
+            say(bad(f"No feature '{ref}' under {cfg['facts']['specsDir']}/."))
+            return EXIT_USAGE
+    specs = load_specs(cfg)
+    old = next(s for s in specs if s["dir"] == old_dir)
+    new = next(s for s in specs if s["dir"] == new_dir)
+    if old["feature"] == new["feature"]:
+        say(bad(f"{old['feature']} cannot supersede itself: name the newer feature with --by."))
+        return EXIT_USAGE
+    if new["supersededBy"]:
+        say(bad(f"{new['feature']} is itself superseded by {new['supersededBy']}: retire {old['feature']} in favour of the feature that is in force."))
+        return EXIT_USAGE
+    acs = [a.upper() for part in (args.ac or []) for a in re.findall(r"AC-\d+", part, re.I)]
+    unknown = [a for a in acs if a not in old["acs"]]
+    if unknown:
+        say(bad(f"{old['feature']} does not define {', '.join(unknown)} (it has {', '.join(old['acs']) or 'no criteria'})."))
+        return EXIT_USAGE
+    prd = old_dir / "prd.md"
+    if not prd.exists():
+        say(bad(f"{rel(prd)} is missing."))
+        return EXIT_USAGE
+    text = prd.read_text(encoding="utf-8")
+    status = re.search(r"^Status:[ \t]*(.*)$", text, re.M)
+    if not acs:
+        if old["supersededBy"]:
+            say(ok(f"{old['feature']} is already superseded by {old['supersededBy']}: nothing to change."))
+            return EXIT_OK
+        line = f"Status: Superseded by {new['feature']}"
+        if status:
+            text = text[:status.start()] + f"{line} (was: {status.group(1).strip()})" + text[status.end():]
+        else:
+            title = re.search(r"^#[ \t].*$", text, re.M)
+            text = text[:title.end()] + "\n\n" + line + "\n" + text[title.end():] if title else line + "\n\n" + text
+        retired = list(old["acs"])
+    else:
+        retired = [a for a in dict.fromkeys(acs) if a not in old["superseded"]]
+        if not retired:
+            say(ok(f"{', '.join(acs)} of {old['feature']} are already superseded: nothing to change."))
+            return EXIT_OK
+        line = f"Superseded: {', '.join(retired)} by {new['feature']}"
+        marks = list(re.finditer(r"^(?:Status|Superseded):.*$", text[:4000], re.M))
+        anchor = marks[-1] if marks else re.search(r"^#[ \t].*$", text, re.M)
+        at = anchor.end() if anchor else 0
+        text = text[:at] + ("\n" if anchor else "") + line + ("" if anchor else "\n") + text[at:]
+    prd.write_text(text, encoding="utf-8")
+
+    old = next(s for s in load_specs(cfg) if s["dir"] == old_dir)
+    say(ok(f"{rel(prd)}: {line}"))
+    skipped = [chk.get("id", "?") for chk in old["checks"] if check_superseded(old, chk)]
+    mixed = [(chk.get("id", "?"), [a for a in chk.get("covers", []) if a not in old["superseded"]]) for chk in old["checks"]
+             if not check_superseded(old, chk) and any(a in retired for a in chk.get("covers", []))]
+    if skipped:
+        say(f"  these checks no longer run (shown as SKIP, never as a pass): {', '.join(skipped)}")
+    for cid, live in mixed:
+        say(warn(f"  {cid} still runs: it also proves {', '.join(live)}. If it fails because of the retired behaviour, supersede those too or split the check."))
+    say("Commit it so the decision is on record, then implement the new feature:")
+    say(f"  git add {rel(prd)} && git commit -m \"spec: {new['feature']} supersedes {old['feature']}{' ' + ', '.join(retired) if acs else ''}\"")
+    say(f"  ./<%sdlcDir%>/sdlc implement {new['feature']}")
+    return EXIT_OK
+
+
+def cmd_overlaps(cfg: dict, args: argparse.Namespace) -> int:
+    """Read-only: where features overlap, and which overlaps still need a person's decision."""
+    specs = load_specs(cfg)
+    if args.name:
+        target = find_spec(cfg, args.name)
+        if target is None:
+            say(bad(f"No feature '{args.name}' under {cfg['facts']['specsDir']}/."))
+            return EXIT_USAGE
+        chosen = [s for s in specs if s["dir"] == target]
+    else:
+        chosen = [s for s in specs if not s["supersededBy"]]
+    blocked = False
+    for spec in chosen:
+        report = overlap_report(spec, specs)
+        problems = report["malformed"] + report["undeclared"] + report["unresolved"]
+        settled = [(fid, acs) for fid, acs, compatible in report["declared"] if compatible]
+        retired = [(fid, acs) for fid, acs, compatible in report["declared"]
+                   if not compatible and all(a in next(s for s in specs if s["feature"] == fid)["superseded"] for a in acs)]
+        if not problems and not settled and not retired:
+            if args.name:
+                say(ok(f"{spec['feature']}: no overlap with another feature"))
+            continue
+        say(c(f"\n{spec['feature']} {spec['title']}", "1"))
+        for fid, acs in retired:
+            say(ok(f"  resolved: {fid} {', '.join(acs)} superseded"))
+        for fid, acs in settled:
+            say(ok(f"  resolved: {fid} {', '.join(acs)} marked compatible"))
+        for p in problems:
+            say(bad(f"  open: {p}"))
+        blocked = blocked or bool(problems)
+    if blocked:
+        say("\nDecide each open overlap: ./<%sdlcDir%>/sdlc supersede FEAT-old --by FEAT-new [--ac AC-001,...], `compatible: <why>` on the OVERLAP line, or change the new spec.")
+        return EXIT_HUMAN
+    if not args.name:
+        say(ok("No open overlaps between features."))
+    return EXIT_OK
 
 
 def cmd_feature(cfg: dict, args: argparse.Namespace) -> int:
@@ -5577,6 +5923,12 @@ def build_parser() -> argparse.ArgumentParser:
     nw = sub.add_parser("new")
     nw.add_argument("slug", help="a short feature name such as user-login (not a document: use `spec` for requirements.pdf)")
     nw.add_argument("--title")
+    ss = sub.add_parser("supersede")  # retire an old feature's criteria in favour of a newer one: a person's decision; its checks then show as SKIP
+    ss.add_argument("name", help="the OLD feature: FEAT-001 or its slug")
+    ss.add_argument("--by", required=True, help="the newer feature that replaces it: FEAT-002 or its slug")
+    ss.add_argument("--ac", action="append", help="only these criteria, such as AC-001,AC-003 (repeatable); default: the whole feature")
+    ov = sub.add_parser("overlaps")  # read-only: where features overlap and which overlaps still need a decision
+    ov.add_argument("name", nargs="?", help="one feature (FEAT-002 or its slug); default: every feature in force")
     dp = sub.add_parser("deploy")
     dp.add_argument("environment")
     dp.add_argument("--tag")
@@ -5608,7 +5960,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {
     "setup": cmd_setup, "doctor": cmd_doctor, "agent": cmd_agent, "gates": cmd_gates, "facts": cmd_facts, "verify": cmd_verify, "loop": cmd_loop,
-    "feature": cmd_feature, "spec": cmd_spec, "implement": cmd_implement, "sync": cmd_sync, "onboard": cmd_onboard, "baseline": cmd_baseline, "new": cmd_new, "deploy": cmd_deploy, "secrets": cmd_secrets, "design": cmd_design, "api": cmd_api, "up": cmd_up, "down": cmd_down, "report": cmd_report,
+    "feature": cmd_feature, "spec": cmd_spec, "implement": cmd_implement, "sync": cmd_sync, "onboard": cmd_onboard, "baseline": cmd_baseline, "new": cmd_new, "supersede": cmd_supersede, "overlaps": cmd_overlaps, "deploy": cmd_deploy, "secrets": cmd_secrets, "design": cmd_design, "api": cmd_api, "up": cmd_up, "down": cmd_down, "report": cmd_report,
 }
 
 

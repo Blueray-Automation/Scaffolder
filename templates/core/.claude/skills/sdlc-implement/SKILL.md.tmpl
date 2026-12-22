@@ -33,7 +33,7 @@ On Windows PowerShell or cmd, write `.\<%sdlcDir%>\sdlc.cmd` wherever this says 
 ## 2. Get the exact prompt the CLI would send an agent
 
 `./<%sdlcDir%>/sdlc implement $ARGUMENTS --dry-run --agent claude` runs nothing and starts no agent. It checks that the spec is complete (if not, it says what is
-missing: tell the person, and stop) and prints `prompt: .ai/evidence/<run>/implement.prompt.md`.
+missing: tell the person, and stop) and that it does not overlap a feature still in force (if it does, show the person the overlaps and the choices it prints, and stop: never run `supersede` or edit another feature's spec yourself) and prints `prompt: .ai/evidence/<run>/implement.prompt.md`.
 
 **Read that whole file and do what it says.** It holds the PRD, every check, this repository's rules and playbooks, which files are protected, and the
 hard rules. One thing changes because you can talk to the person: where it says to write questions to a file and stop, ask the person here and wait

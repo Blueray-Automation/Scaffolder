@@ -73,9 +73,22 @@ One honest limit: the commands, the order and what each agent is shown are teste
 
 If you would rather not use an agent, write the spec yourself (`./scripts/sdlc new <name>`) and the code yourself; `verify` and the gates work the same.
 
+## When a new PRD overlaps a feature you already have
+
+Say the project already has `FEAT-001`, a login with a username and a password, and your new PRD describes the login screen with an email instead. Both specs cannot be in force: the moment the new code lands, FEAT-001's checks fail, and the loop can never go green. The agent is not allowed to edit FEAT-001's spec, so the decision has to be yours.
+
+1. `./scripts/sdlc spec login-prd.pdf` shows the drafting agent every feature that already exists. Its draft gets a section **Overlaps with existing features** with one line per collision, such as `- OVERLAP: FEAT-001 AC-001, AC-002: username login vs email login (AC-001, AC-002 here)`, or `None.`. The tool also compares the checks itself (the same request expecting a different result, the same test file), and sends the draft back if the agent missed one.
+2. `./scripts/sdlc implement FEAT-002` refuses while an overlap is open, and says which one. `./scripts/sdlc overlaps` lists them all.
+3. You decide each one:
+   - **The new PRD wins:** `./scripts/sdlc supersede FEAT-001 --by FEAT-002 --ac AC-001,AC-002` (leave out `--ac` to retire the whole feature). It writes `Superseded: AC-001, AC-002 by FEAT-002` (or `Status: Superseded by FEAT-002`) into FEAT-001's `prd.md`. Commit it: the decision is now in git. Those checks show as **SKIP** in every report, never as a pass, and the rest of FEAT-001 is still verified.
+   - **Both can hold:** add `compatible: <why>` to the OVERLAP line.
+   - **The new PRD is wrong:** change it so it no longer collides.
+4. Then `./scripts/sdlc implement FEAT-002` as usual.
+
 ## Something went wrong
 
 - `./scripts/sdlc doctor` says which tool is missing. `./scripts/sdlc agent` shows which AI agents are installed and lets you pick one.
 - A `spec` draft that will not validate is sent back to the agent up to three times, then left for you with the problems listed.
+- `implement` says a feature "overlaps a feature that is still in force": see [When a new PRD overlaps a feature you already have](#when-a-new-prd-overlaps-a-feature-you-already-have).
 - `implement --dry-run` and `spec --dry-run` print the prompt and the command and run nothing.
 - [Troubleshooting](Troubleshooting) has the messages you are most likely to meet.

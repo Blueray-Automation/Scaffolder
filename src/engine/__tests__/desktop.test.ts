@@ -139,7 +139,10 @@ while time.time() < deadline:
             for name in ("prd.md", "acceptance.json"):
                 text = (next(specs.glob("FEAT-000-*")) / name).read_text(encoding="utf-8")
                 text = text.replace("# FEAT-000: Hello World", "# FEAT-000: Customer Login")  # a feature of its own: the folder is named after it
-                (target / name).write_text(text.replace("FEAT-000", "FEAT-001"), encoding="utf-8")
+                text = text.replace("FEAT-000", "FEAT-001")
+                if name == "prd.md":  # a copy of the worked example overlaps it, and a draft must say so (sdlc overlaps)
+                    text += "\\n## Overlaps with existing features\\n- OVERLAP: FEAT-000: compatible: the same hello world, kept as it is\\n"
+                (target / name).write_text(text, encoding="utf-8")
         os.write(fd, b"\\x04" if mode == "eof" else b"\\n")
 _, status = os.waitpid(pid, 0)
 print(json.dumps({"code": os.waitstatus_to_exitcode(status), "sent": sent, "output": buf.decode("utf-8", "replace").replace("\\r", "")}))
