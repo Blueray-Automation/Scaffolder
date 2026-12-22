@@ -78,4 +78,5 @@ If you would rather not use an agent, write the spec yourself (`./scripts/sdlc n
 - `./scripts/sdlc doctor` says which tool is missing. `./scripts/sdlc agent` shows which AI agents are installed and lets you pick one.
 - A `spec` draft that will not validate is sent back to the agent up to three times, then left for you with the problems listed.
 - `implement --dry-run` and `spec --dry-run` print the prompt and the command and run nothing.
+- The machine froze or the session ended halfway through `implement`? Do not stash the half-written code: `implement FEAT-xxx --resume` keeps it and has the agent finish it.
 - [Troubleshooting](Troubleshooting) has the messages you are most likely to meet.

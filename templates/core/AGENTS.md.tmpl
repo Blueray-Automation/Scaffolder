@@ -41,6 +41,7 @@ The order of the chain is **design, then API, then screens**: an API exists to s
 ./<%sdlcDir%>/sdlc loop       # verify -> heal -> verify (max <%maxIterations%> iterations)
 ./<%sdlcDir%>/sdlc spec requirements.pdf   # an agent drafts prd.md + acceptance.json from a document; you review the draft
 ./<%sdlcDir%>/sdlc implement FEAT-001   # spec in (prd.md + acceptance.json), verified code out; needs an agent
+./<%sdlcDir%>/sdlc implement FEAT-001 --resume   # a run was cut off (session ended, machine froze): keep its uncommitted work and finish it
 ./<%sdlcDir%>/sdlc sync       # install dependencies if a manifest (<%manifests%>) changed
 <%#hasDesign%>
 ./<%sdlcDir%>/sdlc design sync    # rewrite the generated files from the design tokens (.ai/design/tokens.json)

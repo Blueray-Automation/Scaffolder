@@ -230,12 +230,26 @@ You (or the project) chose `none`, or the command is empty. Run `./scripts/sdlc 
 
 ### `You have uncommitted changes outside this feature's spec`
 `implement` wants a clean tree so the diff you review is only the agent's work. Commit or stash your changes, or pass `--allow-dirty`.
+If the changes are an earlier, unfinished `implement` of the same feature, do not stash them: see the next entry.
+
+### The machine froze or the session ended while `implement` was running
+Keep the half-finished work and continue it:
+
+```bash
+./scripts/sdlc implement FEAT-002 --resume
+```
+
+`implement` records a run while it is in progress (`.ai/evidence/implement-in-progress.json`, never committed) and forgets it once the feature passes.
+After a run is cut off, the next plain `implement` of that feature recognises the leftover changes as its work and suggests `--resume`.
+`--resume` keeps those changes, skips the baseline (unfinished code is expected to fail it), and gives the agent a list of the files changed since the run started, with the instruction to finish them rather than start over. The loop then proves the result as usual.
+It works the same after a run that got stuck or stopped with questions, and for work cut off before this record existed (every uncommitted change outside the spec is then treated as the feature's work).
+If the leftover changes belong to another feature, `implement` says which one to resume first. `is still running in this project` means another `implement` is really running; if you are sure it is not, delete that file.
 
 ### `The project is already failing before any change`
 The baseline gates were red before the agent started. Fix that first (`./scripts/sdlc gates`), or pass `--skip-baseline` to let the agent try anyway.
 
 ### `The agent could not proceed without answers from you`
-The agent decided the spec was ambiguous and wrote questions instead of guessing. Answer them in `prd.md` / `acceptance.json`, then run again.
+The agent decided the spec was ambiguous and wrote questions instead of guessing. Answer them in `prd.md` / `acceptance.json`, then continue with `implement FEAT-xxx --resume`, which keeps what the agent wrote so far.
 
 ### `INTEGRITY VIOLATION: the agent changed files that define what 'correct' means`
 The agent edited your spec or the gate config. Revert with `git checkout -- <path>` (the tool lists the files) and run again. If it keeps happening, make the PRD clearer: an agent that "fixes" the spec usually found it contradictory.
