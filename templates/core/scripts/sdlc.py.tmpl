@@ -2323,7 +2323,10 @@ def cmd_spec(cfg: dict, args: argparse.Namespace) -> int:
         if spec:
             # the draft must say where it touches existing features; deciding which one wins stays with the person
             report = overlap_report(spec, all_specs)
-            extra = overlap_section_problems(spec) + report["malformed"] + report["undeclared"]
+            # the section only has something to say when another feature of the person's own is in force (not the worked example);
+            # overlaps the tool itself finds are reported either way
+            others = [s for s in all_specs if s["dir"] != spec_dir and s["feature"] != EXAMPLE_FEATURE and not s["supersededBy"]]
+            extra = (overlap_section_problems(spec) if others else []) + report["malformed"] + report["undeclared"]
             errors, good = errors + extra, good and not extra
         if good:
             break
@@ -5920,11 +5923,11 @@ def build_parser() -> argparse.ArgumentParser:
     nw = sub.add_parser("new")
     nw.add_argument("slug", help="a short feature name such as user-login (not a document: use `spec` for requirements.pdf)")
     nw.add_argument("--title")
-    ss = sub.add_parser("supersede", help="retire an old feature's criteria in favour of a newer feature (a person's decision; its checks then show as SKIP)")
+    ss = sub.add_parser("supersede")  # retire an old feature's criteria in favour of a newer one: a person's decision; its checks then show as SKIP
     ss.add_argument("name", help="the OLD feature: FEAT-001 or its slug")
     ss.add_argument("--by", required=True, help="the newer feature that replaces it: FEAT-002 or its slug")
     ss.add_argument("--ac", action="append", help="only these criteria, such as AC-001,AC-003 (repeatable); default: the whole feature")
-    ov = sub.add_parser("overlaps", help="read-only: where features overlap and which overlaps still need a decision")
+    ov = sub.add_parser("overlaps")  # read-only: where features overlap and which overlaps still need a decision
     ov.add_argument("name", nargs="?", help="one feature (FEAT-002 or its slug); default: every feature in force")
     dp = sub.add_parser("deploy")
     dp.add_argument("environment")
